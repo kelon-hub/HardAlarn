@@ -31,7 +31,10 @@ class AlarmService : Service() {
     private var currentVolume = 0.8f
 
     private val resumeRunnable = Runnable {
-        if (!destroyed) play()
+        if (!destroyed) {
+            applyStreamVolume(currentVolume)
+            play()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -47,7 +50,6 @@ class AlarmService : Service() {
         val newPhase = intent?.getIntExtra(EXTRA_PHASE, 1) ?: 1
         val newAlarmId = intent?.getIntExtra(EXTRA_ALARM_ID, -1) ?: -1
 
-        // Если этот же будильник и эта же фаза уже играют (запущены из AlarmReceiver) — не перезапускаем трек с начала
         if (player?.isPlaying == true && newPhase == phase && newAlarmId == alarmId) {
             return START_NOT_STICKY
         }
@@ -58,22 +60,29 @@ class AlarmService : Service() {
         }
         phase = newPhase
         alarmId = newAlarmId
+
+        // Фаза 1: 80% громкости; Фаза 2: старт с тихих 30%
         currentVolume = if (phase == 1) 0.8f else 0.3f
 
         handler.removeCallbacks(resumeRunnable)
         startAsForeground()
-        setSystemAlarmMaxVolume()
+        applyStreamVolume(currentVolume)
         play()
 
         if (phase == 2) startEscalation()
         return START_NOT_STICKY
     }
 
-    private fun setSystemAlarmMaxVolume() {
+    // Управляем реальным системным ползунком громкости будильника (STREAM_ALARM)
+    private fun applyStreamVolume(fraction: Float) {
         val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+        val target = (max * fraction).roundToInt().coerceIn(1, max)
         runCatching {
-            audio.setStreamVolume(AudioManager.STREAM_ALARM, max, 0)
+            audio.setStreamVolume(AudioManager.STREAM_ALARM, target, 0)
+        }
+        runCatching {
+            player?.setVolume(fraction, fraction)
         }
     }
 
@@ -113,7 +122,6 @@ class AlarmService : Service() {
         if (destroyed) return
         stopPlaying()
 
-        // Берём индивидуальную мелодию именно этого будильника (или общую/стандартную)
         val item = if (alarmId > 0) AlarmStorage.getById(this, alarmId) else null
         val customUri = item?.musicUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
         val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
@@ -156,9 +164,7 @@ class AlarmService : Service() {
                 if (currentVolume < 1.0f) {
                     currentVolume = (((currentVolume + 0.1f) * 10).roundToInt() / 10f)
                         .coerceAtMost(1.0f)
-                    runCatching {
-                        player?.setVolume(currentVolume, currentVolume)
-                    }
+                    applyStreamVolume(currentVolume)
                     if (currentVolume < 1.0f) {
                         handler.postDelayed(this, STEP_MS)
                     }
