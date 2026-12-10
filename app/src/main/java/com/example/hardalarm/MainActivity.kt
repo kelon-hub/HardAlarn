@@ -1,8 +1,10 @@
 package com.example.hardalarm
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.AlertDialog
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -54,34 +56,23 @@ class MainActivity : AppCompatActivity() {
         picker.minute = 0
         info = findViewById(R.id.info)
 
-        // Треугольник: общие заметки и фото для всех будильников
         findViewById<View>(R.id.rowMessage).setOnClickListener {
             startActivity(Intent(this, GoalsActivity::class.java))
         }
 
-        // Нота: выбор индивидуальной мелодии для создаваемого будильника
         findViewById<View>(R.id.rowMelody).setOnClickListener {
             pickAudioLauncher.launch(arrayOf("audio/*"))
         }
 
-        // Кнопка СПРАВА: список всех будильников с группировкой по дням и времени
         findViewById<Button>(R.id.btnAllAlarms).setOnClickListener {
             startActivity(Intent(this, AlarmsListActivity::class.java))
         }
 
-        // Кнопка СЛЕВА: настройки будильника (дни недели и режим 1-й фазы)
         findViewById<ImageButton>(R.id.btnAlarmSettings).setOnClickListener {
             showAlarmSettingsDialog()
         }
-
-        // Кнопка ПО ЦЕНТРУ: сохранить новый будильник
-        findViewById<Button>(R.id.btnSet).setOnClickListener {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-            }
+                findViewById<Button>(R.id.btnSet).setOnClickListener {
+            requestRequiredPermissions()
 
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) {
@@ -124,6 +115,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestRequiredPermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.BLUETOOTH_SCAN)
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), 101)
+        }
+    }
+
     private fun showAlarmSettingsDialog() {
         val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
         val dayNames = arrayOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
@@ -147,7 +162,49 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().putString("phase1_style", next).apply()
                 info.text = if (next == "SUNRISE") "Фаза 1: Световой рассвет" else "Фаза 1: Ночные часы"
             }
+            .setNegativeButton("Маячок кровати (BT)") { _, _ ->
+                showBeaconPickerDialog()
+            }
             .setPositiveButton("Готово", null)
+            .show()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun showBeaconPickerDialog() {
+        requestRequiredPermissions()
+        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = btManager?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            info.text = "Включи Bluetooth для выбора наушников-маячка"
+            return
+        }
+
+        val devices = runCatching { adapter.bondedDevices?.toList() ?: emptyList() }.getOrDefault(emptyList())
+        if (devices.isEmpty()) {
+            info.text = "Нет сопряжённых Bluetooth-устройств"
+            return
+        }
+
+        val names = devices.map { "${it.name ?: "Устройство"} (${it.address})" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Выбери наушники у кровати")
+            .setItems(names) { _, which ->
+                val chosen = devices[which]
+                getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("bed_beacon_mac", chosen.address)
+                    .putString("bed_beacon_name", chosen.name ?: chosen.address)
+                    .apply()
+                info.text = "Маячок кровати: ${chosen.name ?: chosen.address}"
+            }
+            .setNeutralButton("Отключить маячок") { _, _ ->
+                getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+                    .edit()
+                    .remove("bed_beacon_mac")
+                    .remove("bed_beacon_name")
+                    .apply()
+                info.text = "Маячок кровати отключён"
+            }
             .show()
     }
 
