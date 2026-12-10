@@ -91,14 +91,16 @@ class AlarmActivity : AppCompatActivity() {
             } else if (isInterphase) {
                 progress.text = "Ждём 2-ю фазу! Посмотри на фото выше"
             } else if (solved) {
-                finishPhase2AndShowGoals()
-            } else {
+                finishPhase2AndStartLocator()
+            } else if (index >= 3) {
                 emergencyTaps++
                 if (emergencyTaps >= 15) {
-                    finishPhase2AndShowGoals()
+                    finishPhase2AndStartLocator()
                 } else {
-                    stopButton.text = "Реши примеры (сброс: $emergencyTaps/15)"
+                    stopButton.text = "Сброс после 3 примеров ($emergencyTaps/15)"
                 }
+            } else {
+                progress.text = "Реши хотя бы 3 примера для доступа к сбросу!"
             }
         }
 
@@ -108,8 +110,7 @@ class AlarmActivity : AppCompatActivity() {
 
         setup()
     }
-
-    private fun enterInterphaseMode() {
+        private fun enterInterphaseMode() {
         isInterphase = true
         stopVisualAnimators()
         rootLayout.setBackgroundColor(Color.parseColor("#0D0D12"))
@@ -136,10 +137,9 @@ class AlarmActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun finishPhase2AndShowGoals() {
+    private fun finishPhase2AndStartLocator() {
         handler.removeCallbacksAndMessages(null)
         interphaseTimer?.cancel()
-        AlarmService.stop(this)
 
         if (alarmId > 0) {
             val item = AlarmStorage.getById(this, alarmId)
@@ -152,6 +152,9 @@ class AlarmActivity : AppCompatActivity() {
                 }
             }
         }
+
+        // Запускаем Фазу 3: 10 минут утренней музыки на 20% + Bluetooth-локатор кровати (отсечка через 15 мин от 1-й фазы)
+        AlarmService.startPhase3Locator(this, alarmId)
 
         startActivity(Intent(this, GoalsActivity::class.java))
         finish()
@@ -174,6 +177,13 @@ class AlarmActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         interphaseTimer?.cancel()
         stopVisualAnimators()
+
+        if (phase == 1) {
+            getSharedPreferences("hard_alarm", MODE_PRIVATE)
+                .edit()
+                .putLong("phase1_start_ms", System.currentTimeMillis())
+                .apply()
+        }
 
         AlarmService.start(this, phase, alarmId)
         loadNoteMedia()
@@ -270,46 +280,51 @@ class AlarmActivity : AppCompatActivity() {
             solved = true
             handler.removeCallbacksAndMessages(null)
             AlarmService.stop(this)
-            progress.text = "Все 5 примеров решены. Свобода!"
+            progress.text = "Все 5 примеров решены! Впереди 10 мин. музыки и локатор."
             question.visibility = View.GONE
             btnMute.visibility = View.GONE
             buttons.forEach { it.visibility = View.GONE }
-            stopButton.text = "СТОП И ПОКАЗАТЬ ЦЕЛИ"
+            stopButton.text = "ЗАПУСТИТЬ ЛОКАТОР И ЦЕЛИ"
             return
         }
         val p = problems[index]
         btnMute.isEnabled = true
-btnMute.text = "Приглушить звук на 20 сек"
-progress.text = "Пример ${index + 1} из ${problems.size}"
-question.visibility = View.VISIBLE
-question.text = p.question
-p.options.forEachIndexed { i, opt ->
-buttons[i].apply {
-visibility = View.VISIBLE
-text = opt
-setOnClickListener {
-if (i == p.correctIndex) {
-index++
-showProblem()
-} else {
-progress.text = "Ошибка! Решаем заново"
-problems = MathGenerator.generate(5)
-index = 0
-showProblem()
+        btnMute.text = "Приглушить звук на 20 сек"
+        progress.text = "Пример ${index + 1} из ${problems.size}"
+        question.visibility = View.VISIBLE
+        question.text = p.question
+        p.options.forEachIndexed { i, opt ->
+            buttons[i].apply {
+                visibility = View.VISIBLE
+                text = opt
+                setOnClickListener {
+                    if (i == p.correctIndex) {
+                        index++
+                        showProblem()
+                    } else {
+                        progress.text = "Ошибка! Решаем заново"
+                        problems = MathGenerator.generate(5)
+                        index = 0
+                        showProblem()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopVisualAnimators() {
+        sunriseAnimator?.cancel()
+        brightnessAnimator?.cancel()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        interphaseTimer?.cancel()
+        stopVisualAnimators()
+        // Не останавливаем сервис, если уже запущена Фаза 3 (Локатор)
+        if (!solved) {
+            AlarmService.stop(this)
+        }
+        super.onDestroy()
+    }
 }
-}
-}
-}
-}
-private fun stopVisualAnimators() {
-sunriseAnimator?.cancel()
-brightnessAnimator?.cancel()
-}
-override fun onDestroy() {
-handler.removeCallbacksAndMessages(null)
-interphaseTimer?.cancel()
-stopVisualAnimators()
-AlarmService.stop(this)
-super.onDestroy()
-}
-}        
