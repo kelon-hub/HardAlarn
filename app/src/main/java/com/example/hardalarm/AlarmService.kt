@@ -1,6 +1,7 @@
 package com.example.hardalarm
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,6 +27,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlin.math.roundToInt
 
@@ -53,7 +55,6 @@ class AlarmService : Service() {
         }
     }
 
-    // По истечении 10–15 минут не обрываем трек резко, а даём ему доиграть до конца
     private val finishSongGracefullyRunnable = Runnable {
         if (destroyed || phase != 3) return@Runnable
         cleanupBt()
@@ -64,21 +65,19 @@ class AlarmService : Service() {
             p.setOnCompletionListener {
                 stopSelf()
             }
-            // Страховка на случай слишком длинного аудиофайла (макс. +5 минут на доигрывание)
             handler.postDelayed({ stopSelf() }, 5 * 60_000L)
         } else {
             stopSelf()
         }
     }
 
-    // Плавное затухание и остановка режима "30 минут до сна"
     private val sleepFadeRunnable = object : Runnable {
         override fun run() {
             if (destroyed || phase != 4) return
             if (currentVolume > 0.05f) {
                 currentVolume = (currentVolume - 0.03f).coerceAtLeast(0.02f)
                 runCatching { player?.setVolume(currentVolume, currentVolume) }
-                handler.postDelayed(this, 3 * 60_000L) // каждые 3 минуты чуть тише
+                handler.postDelayed(this, 3 * 60_000L)
             }
         }
     }
@@ -86,8 +85,7 @@ class AlarmService : Service() {
     private val stopSleepRunnable = Runnable {
         stopSelf()
     }
-
-    private val gattCallback = object : BluetoothGattCallback() {
+        private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 runCatching { gatt.readRemoteRssi() }
@@ -162,14 +160,15 @@ class AlarmService : Service() {
             handler.removeCallbacks(resumeRunnable)
             stopPlaying()
             handler.postDelayed(resumeRunnable, MUTE_MS)
-            return START_NOT_STICKY
+            return START_STICKY
         }
 
         val newPhase = intent?.getIntExtra(EXTRA_PHASE, 1) ?: 1
         val newAlarmId = intent?.getIntExtra(EXTRA_ALARM_ID, -1) ?: -1
 
         if (player?.isPlaying == true && newPhase == phase && newAlarmId == alarmId) {
-            return START_NOT_STICKY
+            broadcastVolume(currentVolume)
+            return START_STICKY
         }
 
         if (newPhase != phase) {
@@ -185,7 +184,7 @@ class AlarmService : Service() {
 
         if (phase == 3) {
             setupPhase3Locator()
-            return START_NOT_STICKY
+            return START_STICKY
         }
 
         if (phase == 4) {
@@ -200,7 +199,31 @@ class AlarmService : Service() {
         play()
 
         if (phase == 2) startEscalation()
-        return START_NOT_STICKY
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+        val unresolvedId = prefs.getInt("unresolved_alarm_id", -1)
+        val unresolvedPhase = prefs.getInt("unresolved_phase", 1)
+
+        if (unresolvedId != -1) {
+            val restartIntent = Intent(applicationContext, AlarmReceiver::class.java)
+                .setAction(if (unresolvedPhase == 2) AlarmScheduler.ACTION_PHASE_2 else AlarmScheduler.ACTION_PHASE_1)
+                .putExtra("alarm_id", unresolvedId)
+
+            val pi = PendingIntent.getBroadcast(
+                applicationContext, 7777, restartIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.setExactAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 1000L,
+                pi
+            )
+        }
+        super.onTaskRemoved(rootIntent)
     }
         private fun setupPhase3Locator() {
         val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
@@ -236,7 +259,6 @@ class AlarmService : Service() {
         handler.postDelayed(finishSongGracefullyRunnable, durationMs)
     }
 
-    // Режим 4: 30 минут лёгкой музыки перед сном с плавным затуханием
     private fun setupPhase4SleepMusic() {
         currentVolume = 0.3f
         startAsForeground("Режим сна (30 мин.)", "Лёгкая музыка с плавным затуханием...")
@@ -297,6 +319,15 @@ class AlarmService : Service() {
         runCatching {
             player?.setVolume(fraction, fraction)
         }
+        broadcastVolume(fraction)
+    }
+
+    private fun broadcastVolume(fraction: Float) {
+        sendBroadcast(
+            Intent("com.example.hardalarm.VOLUME_UPDATE")
+                .setPackage(packageName)
+                .putExtra("volume", fraction)
+        )
     }
 
     private fun startAsForeground(titleText: String, contentText: String) {
