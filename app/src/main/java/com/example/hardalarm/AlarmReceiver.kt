@@ -20,12 +20,17 @@ class AlarmReceiver : BroadcastReceiver() {
         val alarmId = intent.getIntExtra("alarm_id", -1)
         val alarmItem = if (alarmId > 0) AlarmStorage.getById(context, alarmId) else null
 
-        // Если этот конкретный будильник выключен тумблером в списке — не звоним
         if (alarmItem != null && !alarmItem.enabled) return
 
         val phase = if (intent.action == AlarmScheduler.ACTION_PHASE_1) 1 else 2
 
-        // 1. Принудительно будим экран телефона/планшета, даже если он выключен
+        // Фиксируем нерешённый звонок: если телефон выключат в 5:03 и включат в 12:49 — он зазвонит заново
+        context.getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+            .edit()
+            .putInt("unresolved_alarm_id", if (alarmId > 0) alarmId else 1)
+            .putInt("unresolved_phase", phase)
+            .apply()
+
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         @Suppress("DEPRECATION")
         val wakeLock = pm.newWakeLock(
@@ -36,7 +41,6 @@ class AlarmReceiver : BroadcastReceiver() {
         )
         runCatching { wakeLock.acquire(15_000L) }
 
-        // 2. Запускаем звук сразу в фоновом сервисе (пробивает блокировку экрана)
         AlarmService.start(context, phase, alarmId)
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
