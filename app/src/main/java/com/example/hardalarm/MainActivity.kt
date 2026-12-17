@@ -42,7 +42,25 @@ class MainActivity : AppCompatActivity() {
             }
             currentMusicUri = uri.toString()
             currentMusicName = getFileName(uri) ?: "Своя мелодия"
-            info.text = "Мелодия: $currentMusicName"
+            info.text = "Мелодия будильника: $currentMusicName"
+        }
+    }
+
+    private val pickSleepAudioLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+                .edit()
+                .putString("sleep_music_uri", uri.toString())
+                .apply()
+            AlarmService.startSleepMusic(this)
+            info.text = "Сон 30 мин. запущен (${getFileName(uri) ?: "трек"})"
         }
     }
 
@@ -69,9 +87,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<ImageButton>(R.id.btnAlarmSettings).setOnClickListener {
-            showAlarmSettingsDialog()
+            openSettingsMenu()
         }
-                findViewById<Button>(R.id.btnSet).setOnClickListener {
+               findViewById<Button>(R.id.btnSet).setOnClickListener {
             requestRequiredPermissions()
 
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -115,6 +133,68 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openSettingsMenu() {
+        val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+        val currentStyle = prefs.getString("phase1_style", "NIGHT_CLOCK")
+        val styleLabel = if (currentStyle == "SUNRISE") "Фаза 1: Световой рассвет" else "Фаза 1: Ночные часы"
+        val sleepUri = prefs.getString("sleep_music_uri", null)
+
+        val menuItems = arrayOf(
+            "Дни недели повтора",
+            styleLabel,
+            "Маячок кровати (Bluetooth)",
+            if (sleepUri != null) "Запустить сон 30 мин. (лёгкая музыка)" else "Выбрать музыку и запустить сон (30 мин.)",
+            "Сменить музыку для сна",
+            "Остановить музыку сна"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("Настройки будильника и сна")
+            .setItems(menuItems) { _, which ->
+                when (which) {
+                    0 -> showDaysPickerDialog()
+                    1 -> {
+                        val next = if (currentStyle == "SUNRISE") "NIGHT_CLOCK" else "SUNRISE"
+                        prefs.edit().putString("phase1_style", next).apply()
+                        info.text = if (next == "SUNRISE") "Фаза 1: Световой рассвет" else "Фаза 1: Ночные часы"
+                    }
+                    2 -> showBeaconPickerDialog()
+                    3 -> {
+                        if (sleepUri != null) {
+                            AlarmService.startSleepMusic(this)
+                            info.text = "Режим сна запущен на 30 мин. (лёгкая музыка)"
+                        } else {
+                            pickSleepAudioLauncher.launch(arrayOf("audio/*"))
+                        }
+                    }
+                    4 -> pickSleepAudioLauncher.launch(arrayOf("audio/*"))
+                    5 -> {
+                        AlarmService.stop(this)
+                        info.text = "Музыка сна остановлена"
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showDaysPickerDialog() {
+        val dayNames = arrayOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+        val dayCodes = intArrayOf(
+            Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
+            Calendar.THURSDAY, Calendar.FRIDAY, Calendar.SATURDAY, Calendar.SUNDAY
+        )
+        val checked = BooleanArray(7) { i -> selectedDays.contains(dayCodes[i]) }
+
+        AlertDialog.Builder(this)
+            .setTitle("Дни недели")
+            .setMultiChoiceItems(dayNames, checked) { _, which, isChecked ->
+                if (isChecked) selectedDays.add(dayCodes[which])
+                else selectedDays.remove(dayCodes[which])
+            }
+            .setPositiveButton("Готово", null)
+            .show()
+    }
+
     private fun requestRequiredPermissions() {
         val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -137,36 +217,6 @@ class MainActivity : AppCompatActivity() {
         if (needed.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, needed.toTypedArray(), 101)
         }
-    }
-
-    private fun showAlarmSettingsDialog() {
-        val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
-        val dayNames = arrayOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
-        val dayCodes = intArrayOf(
-            Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY,
-            Calendar.THURSDAY, Calendar.FRIDAY, Calendar.SATURDAY, Calendar.SUNDAY
-        )
-        val checked = BooleanArray(7) { i -> selectedDays.contains(dayCodes[i]) }
-
-        val currentStyle = prefs.getString("phase1_style", "NIGHT_CLOCK")
-        val styleTitle = if (currentStyle == "SUNRISE") "Фаза 1: Световой рассвет" else "Фаза 1: Ночные часы"
-
-        AlertDialog.Builder(this)
-            .setTitle("Настройки будильника")
-            .setMultiChoiceItems(dayNames, checked) { _, which, isChecked ->
-                if (isChecked) selectedDays.add(dayCodes[which])
-                else selectedDays.remove(dayCodes[which])
-            }
-            .setNeutralButton(styleTitle) { _, _ ->
-                val next = if (currentStyle == "SUNRISE") "NIGHT_CLOCK" else "SUNRISE"
-                prefs.edit().putString("phase1_style", next).apply()
-                info.text = if (next == "SUNRISE") "Фаза 1: Световой рассвет" else "Фаза 1: Ночные часы"
-            }
-            .setNegativeButton("Маячок кровати (BT)") { _, _ ->
-                showBeaconPickerDialog()
-            }
-            .setPositiveButton("Готово", null)
-            .show()
     }
 
     @SuppressLint("MissingPermission")
