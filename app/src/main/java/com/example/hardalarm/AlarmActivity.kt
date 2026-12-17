@@ -1,7 +1,10 @@
 package com.example.hardalarm
 
 import android.animation.ValueAnimator
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -10,6 +13,7 @@ import android.os.CountDownTimer
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.ImageView
@@ -36,19 +40,26 @@ class AlarmActivity : AppCompatActivity() {
     private lateinit var title: TextView
     private lateinit var question: TextView
     private lateinit var progress: TextView
+    private lateinit var tensionView: TensionView
     private lateinit var buttons: List<Button>
     private lateinit var btnMute: Button
     private lateinit var stopButton: Button
 
     private var notePhoto: ImageView? = null
     private var noteTextView: TextView? = null
+    private var volReceiverRegistered = false
+
+    private val volReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            tensionView.setLevel(i.getFloatExtra("volume", 0.3f))
+        }
+    }
 
     private val unmuteUiRunnable = Runnable {
         btnMute.isEnabled = true
         btnMute.text = "Приглушить звук на 20 сек"
     }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
+        override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 27) {
             setShowWhenLocked(true)
@@ -70,6 +81,17 @@ class AlarmActivity : AppCompatActivity() {
         btnMute = findViewById(R.id.btnMute)
         stopButton = findViewById(R.id.stopButton)
         buttons = listOf(R.id.opt0, R.id.opt1, R.id.opt2, R.id.opt3).map { findViewById(it) }
+
+        tensionView = TensionView(this)
+        (progress.parent as? ViewGroup)?.addView(tensionView, 2)
+
+        val volFilter = IntentFilter("com.example.hardalarm.VOLUME_UPDATE")
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(volReceiver, volFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(volReceiver, volFilter)
+        }
+        volReceiverRegistered = true
 
         val photoId = resources.getIdentifier("notePhoto", "id", packageName)
         if (photoId != 0) notePhoto = findViewById(photoId)
@@ -110,12 +132,14 @@ class AlarmActivity : AppCompatActivity() {
 
         setup()
     }
-        private fun enterInterphaseMode() {
+
+    private fun enterInterphaseMode() {
         isInterphase = true
         stopVisualAnimators()
         rootLayout.setBackgroundColor(Color.parseColor("#0D0D12"))
         title.setTextColor(Color.parseColor("#00BFFF"))
         progress.setTextColor(Color.parseColor("#90CAF9"))
+        tensionView.visibility = View.GONE
 
         title.text = "Междуфазье — не засыпай!"
         stopButton.text = "Ожидание 2-й фазы..."
@@ -136,10 +160,16 @@ class AlarmActivity : AppCompatActivity() {
             }
         }.start()
     }
-
-    private fun finishPhase2AndStartLocator() {
+        private fun finishPhase2AndStartLocator() {
         handler.removeCallbacksAndMessages(null)
         interphaseTimer?.cancel()
+
+        // Снимаем метку нерешённого будильника только после решения примеров
+        getSharedPreferences("hard_alarm", MODE_PRIVATE)
+            .edit()
+            .remove("unresolved_alarm_id")
+            .remove("unresolved_phase")
+            .apply()
 
         if (alarmId > 0) {
             val item = AlarmStorage.getById(this, alarmId)
@@ -153,9 +183,7 @@ class AlarmActivity : AppCompatActivity() {
             }
         }
 
-        // Запускаем Фазу 3: 10 минут утренней музыки на 20% + Bluetooth-локатор кровати (отсечка через 15 мин от 1-й фазы)
         AlarmService.startPhase3Locator(this, alarmId)
-
         startActivity(Intent(this, GoalsActivity::class.java))
         finish()
     }
@@ -174,6 +202,7 @@ class AlarmActivity : AppCompatActivity() {
         emergencyTaps = 0
         stopButton.isEnabled = true
         stopButton.text = "СТОП"
+        tensionView.visibility = View.VISIBLE
         handler.removeCallbacksAndMessages(null)
         interphaseTimer?.cancel()
         stopVisualAnimators()
@@ -183,6 +212,9 @@ class AlarmActivity : AppCompatActivity() {
                 .edit()
                 .putLong("phase1_start_ms", System.currentTimeMillis())
                 .apply()
+            tensionView.setLevel(0.8f)
+        } else {
+            tensionView.setLevel(0.3f)
         }
 
         AlarmService.start(this, phase, alarmId)
@@ -280,6 +312,7 @@ class AlarmActivity : AppCompatActivity() {
             solved = true
             handler.removeCallbacksAndMessages(null)
             AlarmService.stop(this)
+            tensionView.visibility = View.GONE
             progress.text = "Все 5 примеров решены! Впереди 10 мин. музыки и локатор."
             question.visibility = View.GONE
             btnMute.visibility = View.GONE
@@ -321,7 +354,10 @@ class AlarmActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         interphaseTimer?.cancel()
         stopVisualAnimators()
-        // Не останавливаем сервис, если уже запущена Фаза 3 (Локатор)
+        if (volReceiverRegistered) {
+            runCatching { unregisterReceiver(volReceiver) }
+            volReceiverRegistered = false
+        }
         if (!solved) {
             AlarmService.stop(this)
         }
