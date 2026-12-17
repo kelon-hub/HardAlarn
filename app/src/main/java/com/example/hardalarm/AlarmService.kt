@@ -11,9 +11,6 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -41,73 +38,96 @@ class AlarmService : Service() {
     private var alarmId = -1
     private var destroyed = false
     private var currentVolume = 0.8f
+    private var finishingCurrentSong = false
 
     private var targetBeaconMac: String? = null
     private var isNearBed = false
     private var btReceiverRegistered = false
-    private var bleScanning = false
-    private var bluetoothGatt: BluetoothGatt? = null
+    private var activeGatt: BluetoothGatt? = null
 
     private val resumeRunnable = Runnable {
         if (!destroyed) {
+            forceSpeakerOutput()
             applyStreamVolume(currentVolume)
             play()
         }
     }
 
-    private val stopLocatorRunnable = Runnable {
-        stopSelf()
-    }
-
-    private val rssiPollRunnable = object : Runnable {
-        @SuppressLint("MissingPermission")
-        override fun run() {
-            if (destroyed || phase != 3) return
-            val gatt = bluetoothGatt
-            if (gatt != null) {
-                runCatching { gatt.readRemoteRssi() }
+    // По истечении 10–15 минут не обрываем трек резко, а даём ему доиграть до конца
+    private val finishSongGracefullyRunnable = Runnable {
+        if (destroyed || phase != 3) return@Runnable
+        cleanupBt()
+        val p = player
+        if (p != null && p.isPlaying) {
+            finishingCurrentSong = true
+            p.isLooping = false
+            p.setOnCompletionListener {
+                stopSelf()
             }
-            val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter = btManager?.adapter
-            if (adapter != null && adapter.isEnabled && gatt == null) {
-                if (adapter.isDiscovering) adapter.cancelDiscovery()
-                runCatching { adapter.startDiscovery() }
-            }
-            handler.postDelayed(this, 3_000L)
+            // Страховка на случай слишком длинного аудиофайла (макс. +5 минут на доигрывание)
+            handler.postDelayed({ stopSelf() }, 5 * 60_000L)
+        } else {
+            stopSelf()
         }
     }
 
+    // Плавное затухание и остановка режима "30 минут до сна"
+    private val sleepFadeRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed || phase != 4) return
+            if (currentVolume > 0.05f) {
+                currentVolume = (currentVolume - 0.03f).coerceAtLeast(0.02f)
+                runCatching { player?.setVolume(currentVolume, currentVolume) }
+                handler.postDelayed(this, 3 * 60_000L) // каждые 3 минуты чуть тише
+            }
+        }
+    }
+
+    private val stopSleepRunnable = Runnable {
+        stopSelf()
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
-        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 runCatching { gatt.readRemoteRssi() }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                runCatching { gatt.close() }
-                if (bluetoothGatt == gatt) bluetoothGatt = null
             }
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                handleMeasuredRssi(rssi)
+            if (status == BluetoothGatt.GATT_SUCCESS && phase == 3 && !destroyed && !finishingCurrentSong) {
+                handleRssiUpdate(rssi)
             }
         }
     }
 
-    private val bleScanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val mac = result.device?.address ?: return
-            if (!targetBeaconMac.isNullOrBlank() && mac.equals(targetBeaconMac, ignoreCase = true)) {
-                handleMeasuredRssi(result.rssi)
+    private val btScanRunnable = object : Runnable {
+        @SuppressLint("MissingPermission")
+        override fun run() {
+            if (destroyed || phase != 3 || finishingCurrentSong) return
+            val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = btManager?.adapter
+            if (adapter != null && adapter.isEnabled && !targetBeaconMac.isNullOrBlank()) {
+                if (activeGatt == null) {
+                    runCatching {
+                        val dev = adapter.getRemoteDevice(targetBeaconMac)
+                        activeGatt = dev.connectGatt(this@AlarmService, true, gattCallback)
+                    }
+                } else {
+                    runCatching { activeGatt?.readRemoteRssi() }
+                }
+                if (!adapter.isDiscovering) {
+                    runCatching { adapter.startDiscovery() }
+                }
             }
+            handler.postDelayed(this, 4_000L)
         }
     }
 
     private val btReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
         override fun onReceive(context: Context, intent: Intent) {
-            if (phase != 3 || destroyed) return
+            if (phase != 3 || destroyed || finishingCurrentSong) return
             if (BluetoothDevice.ACTION_FOUND == intent.action) {
                 val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
@@ -119,20 +139,19 @@ class AlarmService : Service() {
                 val mac = device?.address ?: return
 
                 if (!targetBeaconMac.isNullOrBlank() && mac.equals(targetBeaconMac, ignoreCase = true)) {
-                    handleMeasuredRssi(rssi)
+                    handleRssiUpdate(rssi)
                 }
             }
         }
     }
 
-    private fun handleMeasuredRssi(rssi: Int) {
-        if (phase != 3 || destroyed) return
-        // RSSI >= -64 dBm соответствует дистанции 2–3 метра до наушников у кровати
+    private fun handleRssiUpdate(rssi: Int) {
         val near = rssi >= -64
         if (near != isNearBed) {
             isNearBed = near
             currentVolume = if (isNearBed) 1.0f else 0.2f
-            handler.post { applyStreamVolume(currentVolume) }
+            forceSpeakerOutput()
+            applyStreamVolume(currentVolume)
         }
     }
 
@@ -155,8 +174,9 @@ class AlarmService : Service() {
 
         if (newPhase != phase) {
             escalating = false
+            finishingCurrentSong = false
             handler.removeCallbacksAndMessages(null)
-            cleanupBluetoothLocator()
+            cleanupBt()
         }
         phase = newPhase
         alarmId = newAlarmId
@@ -168,16 +188,21 @@ class AlarmService : Service() {
             return START_NOT_STICKY
         }
 
+        if (phase == 4) {
+            setupPhase4SleepMusic()
+            return START_NOT_STICKY
+        }
+
         currentVolume = if (phase == 1) 0.8f else 0.3f
         startAsForeground("The Death Clocks", if (phase == 1) "Фаза 1: вставай" else "Фаза 2: реши 5 примеров")
+        forceSpeakerOutput()
         applyStreamVolume(currentVolume)
         play()
 
         if (phase == 2) startEscalation()
         return START_NOT_STICKY
     }
-        @SuppressLint("MissingPermission")
-    private fun setupPhase3Locator() {
+        private fun setupPhase3Locator() {
         val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
         targetBeaconMac = prefs.getString("bed_beacon_mac", null)
         val phase1Start = prefs.getLong("phase1_start_ms", System.currentTimeMillis())
@@ -191,58 +216,75 @@ class AlarmService : Service() {
         }
 
         isNearBed = false
+        finishingCurrentSong = false
         currentVolume = 0.2f
-        startAsForeground("Утренний плейлист + Локатор", "Не подходи к кровати (2–3 м)!")
+        startAsForeground("Утренний плейлист + Локатор", "Играет до конца трека после 10–15 мин.")
+        forceSpeakerOutput()
         applyStreamVolume(currentVolume)
         play()
 
-        val mac = targetBeaconMac
-        if (!mac.isNullOrBlank()) {
-            val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter = btManager?.adapter
-            if (adapter != null && adapter.isEnabled) {
-                // 1. Подключаем GATT для прямого замера RSSI активно подключённых наушников
+        if (!targetBeaconMac.isNullOrBlank()) {
+            if (!btReceiverRegistered) {
                 runCatching {
-                    val device = adapter.getRemoteDevice(mac)
-                    bluetoothGatt = device.connectGatt(this, true, gattCallback)
+                    registerReceiver(btReceiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
+                    btReceiverRegistered = true
                 }
-
-                // 2. Запускаем BLE-сканирование с низкой задержкой (ловит маячок в реальном времени)
-                runCatching {
-                    val scanner = adapter.bluetoothLeScanner
-                    val settings = ScanSettings.Builder()
-                        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                        .build()
-                    scanner?.startScan(null, settings, bleScanCallback)
-                    bleScanning = true
-                }
-
-                // 3. Классический поиск как резервный канал
-                if (!btReceiverRegistered) {
-                    runCatching {
-                        registerReceiver(btReceiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
-                        btReceiverRegistered = true
-                    }
-                }
-                handler.post(rssiPollRunnable)
             }
+            handler.post(btScanRunnable)
         }
 
-        handler.postDelayed(stopLocatorRunnable, durationMs)
+        handler.postDelayed(finishSongGracefullyRunnable, durationMs)
     }
 
-    private fun routeAudioToBuiltInSpeaker(mediaPlayer: MediaPlayer) {
+    // Режим 4: 30 минут лёгкой музыки перед сном с плавным затуханием
+    private fun setupPhase4SleepMusic() {
+        currentVolume = 0.3f
+        startAsForeground("Режим сна (30 мин.)", "Лёгкая музыка с плавным затуханием...")
+        playSleepTrack()
+        handler.postDelayed(sleepFadeRunnable, 3 * 60_000L)
+        handler.postDelayed(stopSleepRunnable, 30 * 60_000L)
+    }
+
+    private fun playSleepTrack() {
+        if (destroyed) return
+        stopPlaying()
+        val prefs = getSharedPreferences("hard_alarm", Context.MODE_PRIVATE)
+        val sleepUriStr = prefs.getString("sleep_music_uri", null)
+        val customUri = sleepUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+
+        val uriToPlay = customUri ?: fallbackUri ?: return
+        runCatching {
+            player = MediaPlayer().apply {
+                setDataSource(this@AlarmService, uriToPlay)
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                isLooping = true
+                prepare()
+                setVolume(currentVolume, currentVolume)
+                start()
+            }
+        }
+    }
+
+    private fun forceSpeakerOutput() {
         val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        // Направляем поток плеера принудительно на встроенный динамик, минуя подключённые наушники
+        runCatching {
+            @Suppress("DEPRECATION")
+            audio.isSpeakerphoneOn = true
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             val speaker = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
             if (speaker != null) {
-                runCatching { mediaPlayer.setPreferredDevice(speaker) }
+                runCatching { player?.setPreferredDevice(speaker) }
             }
         }
-        @Suppress("DEPRECATION")
-        runCatching { audio.isSpeakerphoneOn = true }
     }
 
     private fun applyStreamVolume(fraction: Float) {
@@ -279,7 +321,9 @@ class AlarmService : Service() {
             .setContentText(contentText)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setFullScreenIntent(fsPending, true)
+            .apply {
+                if (phase == 1 || phase == 2) setFullScreenIntent(fsPending, true)
+            }
             .build()
 
         if (Build.VERSION.SDK_INT >= 29) {
@@ -305,6 +349,7 @@ class AlarmService : Service() {
         if (!started && fallbackUri != null) {
             tryPlayUri(fallbackUri)
         }
+        forceSpeakerOutput()
     }
 
     private fun tryPlayUri(uri: Uri): Boolean {
@@ -318,7 +363,6 @@ class AlarmService : Service() {
                         .build()
                 )
                 isLooping = true
-                routeAudioToBuiltInSpeaker(this)
                 prepare()
                 setVolume(currentVolume, currentVolume)
                 start()
@@ -336,6 +380,7 @@ class AlarmService : Service() {
                 if (currentVolume < 1.0f) {
                     currentVolume = (((currentVolume + 0.1f) * 10).roundToInt() / 10f)
                         .coerceAtMost(1.0f)
+                    forceSpeakerOutput()
                     applyStreamVolume(currentVolume)
                     if (currentVolume < 1.0f) {
                         handler.postDelayed(this, STEP_MS)
@@ -349,38 +394,35 @@ class AlarmService : Service() {
     private fun stopPlaying() {
         player?.let { runCatching { it.stop() }; runCatching { it.release() } }
         player = null
-        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        @Suppress("DEPRECATION")
-        runCatching { audio.isSpeakerphoneOn = false }
     }
 
     @SuppressLint("MissingPermission")
-    private fun cleanupBluetoothLocator() {
+    private fun cleanupBt() {
         if (btReceiverRegistered) {
             runCatching { unregisterReceiver(btReceiver) }
             btReceiverRegistered = false
         }
+        runCatching {
+            activeGatt?.disconnect()
+            activeGatt?.close()
+        }
+        activeGatt = null
         val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapter = btManager?.adapter
-        if (bleScanning && adapter != null) {
-            runCatching { adapter.bluetoothLeScanner?.stopScan(bleScanCallback) }
-            bleScanning = false
-        }
         runCatching {
-            if (adapter?.isDiscovering == true) adapter.cancelDiscovery()
-        }
-        runCatching {
-            bluetoothGatt?.disconnect()
-            bluetoothGatt?.close()
-            bluetoothGatt = null
+            if (btManager?.adapter?.isDiscovering == true) {
+                btManager.adapter.cancelDiscovery()
+            }
         }
     }
 
     override fun onDestroy() {
         destroyed = true
         handler.removeCallbacksAndMessages(null)
-        cleanupBluetoothLocator()
+        cleanupBt()
         stopPlaying()
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        @Suppress("DEPRECATION")
+        runCatching { audio.isSpeakerphoneOn = false }
         super.onDestroy()
     }
 
@@ -407,6 +449,10 @@ class AlarmService : Service() {
             start(context, 3, alarmId)
         }
 
+        fun startSleepMusic(context: Context) {
+            start(context, 4, -1)
+        }
+
         fun muteTemporarily(context: Context) {
             runCatching {
                 context.startService(
@@ -422,6 +468,3 @@ class AlarmService : Service() {
         }
     }
 }
-
-
-    
